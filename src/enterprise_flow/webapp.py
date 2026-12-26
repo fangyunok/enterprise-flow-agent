@@ -29,7 +29,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from .resources import web_path
+from .resources import PACKAGED_DATA_DIR, web_path
 from .service import DomainError, EnterpriseService
 
 _COOKIE = "enterprise_flow_demo"
@@ -311,9 +311,8 @@ def create_app(database_path: Path | str | None = None, model_mode: str = "fixtu
         return Response(METRICS.render(), media_type="text/plain; version=0.0.4; charset=utf-8", headers=_NO_CACHE)
 
     async def evaluation(request):
-        from .resources import data_path
         try:
-            summary = json.loads(data_path("eval_summary.json").read_text(encoding="utf-8"))
+            summary = json.loads((PACKAGED_DATA_DIR / "eval_summary.json").read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             summary = {"sources": [], "retrieval": [], "model": [], "planner": []}
         return _response(summary)
