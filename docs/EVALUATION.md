@@ -6,7 +6,7 @@
 
 - **控制台资产外置**：`src/enterprise_flow/web/` 下的 `index.html`、`console.css`、`console.js` 作为包资产随 wheel 发布，`webapp.py` 只负责加载与注入模式标签。CI 的 wheel 校验把 `.html` / `.css` / `.js` 与 `.py` / `.json` 一起逐字节比对源码树。
 - **真实端口上的控制台冒烟**：`scripts/smoke_console.py` 在临时端口启动真实 uvicorn 进程，逐项检查页面与模式标签注入、资产 MIME 类型、登录与身份过滤、草稿金额、审批恢复、重复提交返回同一编号、跨恢复累计的 trace span、Prometheus 指标、审计事件、打包的评测摘要、多角色与规划层的只读性、租户隔离，以及 SSE 事件流的 `data:` 帧。
-- **指标端点**：`/api/metrics`（控制台）与 `/metrics`（FastAPI）输出 Prometheus 文本，指标由运行路径直接累加，不引入客户端库。CI 校验 FastAPI 契约的路径集合包含 `/metrics`，且该端点返回 `text/plain`。
+- **指标端点**　`/api/metrics`（控制台）与 `/metrics`（FastAPI）输出 Prometheus 文本。FastAPI 通过 `include_in_schema=False` 将采集端点排除在 OpenAPI 文档之外。CI 核对文档中的七条路径，并单独请求 `/metrics`，检查 HTTP 状态码、文本类型和协议版本。
 - **SDK 闭环**：`tests/test_client.py` 的 7 项测试在真实端口上跑通登录 → 范围受控读取 → 建草稿 → 确认 → 提交 → 幂等重放，`approve` 后断言工具调用不少于 5 次且 trace span 不少于 5 个；未登录读取必须返回 `authentication_required` / 401。客户端只用标准库实现，测试里直接断言模块命名空间中不出现 `httpx` 或 `requests`。
 - **评测摘要不漂移**：`scripts/build_eval_summary.py` 由 `results/` 重新生成 `src/enterprise_flow/data/eval_summary.json`，CI 用 `git diff --exit-code` 拦住漂移，控制台展示的数字始终与提交在仓库里的原始记录一致。
 - **交付形态**：`scripts/build_site_bundle.py` 产出 `dist/site`（入口 + 与源码逐字节一致的包副本 + 最小依赖清单），用于发布只有单端口 HTTP 服务的环境；另有 Dockerfile（多阶段构建、非 root 运行）与 `docker-compose.yml`（控制台 7861 / API 8000）。
