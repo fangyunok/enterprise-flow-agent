@@ -15,6 +15,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import json
 import statistics
 import sys
@@ -90,13 +91,24 @@ def build_retriever(arguments, dimension: int) -> PolicyRetriever | None:
     return PolicyRetriever(embedder=embedder, store=store, reranker=reranker, top_k=arguments.top_k, top_n=arguments.top_n)
 
 
+def _ranking_metrics(entries: list[dict], k_values) -> dict:
+    total = len(entries)
+    ranks = [entry["rank"] for entry in entries if entry["rank"] is not None]
+    return {
+        "queries": total,
+        "recall": {f"@{k}": sum(rank <= k for rank in ranks) / total for k in k_values},
+        "mrr": sum(1.0 / rank for rank in ranks) / total,
+        "leaks": sum(len(entry["out_of_scope"]) for entry in entries),
+        "empty_results": sum(not entry["returned"] for entry in entries),
+    }
+
+
 def run(service: EnterpriseService, queries: list[dict], k_values=K_VALUES) -> dict:
-    hits = {k: 0 for k in k_values}
-    reciprocal = []
-    leaks = 0
-    empty = 0
+    if not queries:
+        raise ValueError("Retrieval evaluation requires at least one labelled query")
     latencies = []
     per_query = []
+    by_origin = defaultdict(list)
     candidate_sizes = []
     for query in queries:
         principal = Principal(user_id=f"eval-{query['tenant_id']}-{query['department_id']}", tenant_id=query["tenant_id"],
@@ -107,25 +119,18 @@ def run(service: EnterpriseService, queries: list[dict], k_values=K_VALUES) -> d
         results = service.search_policies(principal, query["query"], query["trip_date"])
         latencies.append((time.perf_counter() - started) * 1000)
         returned = [row["policy_id"] for row in results]
-        leaks += sum(1 for identifier in returned if identifier not in allowed)
         candidate_sizes.append(len(allowed))
-        if not results:
-            empty += 1
         expected = set(query["expected_policy_ids"])
         rank = next((index + 1 for index, identifier in enumerate(returned) if identifier in expected), None)
-        for k in k_values:
-            hits[k] += int(rank is not None and rank <= k)
-        reciprocal.append(1.0 / rank if rank else 0.0)
-        per_query.append({"query_id": query["query_id"], "origin": query["origin"], "query": query["query"],
-                          "expected": sorted(expected), "returned": returned[:5], "rank": rank})
-    total = len(queries) or 1
-    human = [entry for entry in per_query if entry["origin"] == "human"]
+        entry = {"query_id": query["query_id"], "origin": query["origin"], "query": query["query"],
+                 "expected": sorted(expected), "returned": returned, "rank": rank,
+                 "out_of_scope": [identifier for identifier in returned if identifier not in allowed]}
+        per_query.append(entry)
+        by_origin[entry["origin"]].append(entry)
+    human = by_origin.get("human")
     return {
-        "queries": len(queries),
-        "recall": {f"@{k}": hits[k] / total for k in k_values},
-        "mrr": sum(reciprocal) / total,
-        "leaks": leaks,
-        "empty_results": empty,
+        **_ranking_metrics(per_query, k_values),
+        "by_origin": {origin: _ranking_metrics(entries, k_values) for origin, entries in by_origin.items()},
         "latency_p50_ms": round(statistics.median(latencies), 2),
         "scoped_pool_p50": statistics.median(candidate_sizes) if candidate_sizes else 0,
         "scoped_pool_max": max(candidate_sizes) if candidate_sizes else 0,
@@ -135,11 +140,11 @@ def run(service: EnterpriseService, queries: list[dict], k_values=K_VALUES) -> d
 
 
 def render(label: str, mode: str, embedder_name: str, reranker_name: str, store_name: str,
-           measured: dict, indexed: int, arguments, repeated: bool) -> str:
+           measured: dict, indexed: int) -> str:
     lines = [f"### {label}", "",
              f"- 配置：retrieval_mode=`{mode}` | embedder=`{embedder_name}` | reranker=`{reranker_name}` | store=`{store_name}`",
              f"- 语料：{measured.get('corpus_clauses', 0)} 条条款"
-             + (f"（向量索引入库 {indexed} 条，同一索引反复复用：{'否' if repeated else '是'}）" if indexed else "（关键词路径不建向量索引）"),
+             + (f"（向量索引入库 {indexed} 条）" if indexed else "（关键词路径不建向量索引）"),
              f"- 查询集：{measured['queries']} 条（含人工撰写 {sum(1 for entry in measured['per_query'] if entry['origin'] == 'human')} 条）", "",
              "| 指标 | 值 |", "| --- | --- |",
              f"| Recall@1 | {measured['recall']['@1']:.3f} |",
@@ -150,7 +155,13 @@ def render(label: str, mode: str, embedder_name: str, reranker_name: str, store_
              f"| 越权泄漏（必须为 0） | {measured['leaks']} |",
              f"| 授权候选集 P50 / 最大条款数 | {measured['scoped_pool_p50']} / {measured['scoped_pool_max']} |",
              f"| 单查询 P50 延迟 | {measured['latency_p50_ms']} ms |", ""]
-    return "\n".join(lines)
+    lines += ["| 查询来源 | 数量 | Recall@1 | Recall@3 | Recall@5 | MRR | 空结果 | 越权条款 |",
+              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for origin, group in sorted(measured["by_origin"].items()):
+        recall = group["recall"]
+        lines.append(f"| {origin} | {group['queries']} | {recall['@1']:.3f} | {recall['@3']:.3f} | "
+                     f"{recall['@5']:.3f} | {group['mrr']:.3f} | {group['empty_results']} | {group['leaks']} |")
+    return "\n".join(lines) + "\n"
 
 
 def main() -> int:
@@ -200,7 +211,7 @@ def main() -> int:
 
     label = arguments.label or measured["mode"]
     section = render(label, measured["mode"], measured["embedder"], measured["reranker"], measured["store"],
-                     measured, measured["indexed_documents"], arguments, repeated=arguments.append)
+                     measured, measured["indexed_documents"])
 
     header = "# 检索评测记录\n\n数据集由 `scripts/build_retrieval_dataset.py` 生成，评测由 `scripts/evaluate_retrieval.py` 运行。\n\
 召回口径为「期望条款是否出现在前 k 条」，MRR 取首个命中排名的倒数；越权泄漏统计检索结果中不属于\n\
@@ -213,8 +224,8 @@ def main() -> int:
     existing = json.loads(RAW_PATH.read_text(encoding="utf-8")) if (arguments.append and RAW_PATH.exists()) else []
     if not isinstance(existing, list):
         existing = [existing]
-    existing.append({key: value for key, value in measured.items() if key != "per_query"}
-                    | {"label": label, "unranked": sum(1 for entry in measured["per_query"] if entry["rank"] is None)})
+    existing.append({**measured, "label": label,
+                     "unranked": sum(entry["rank"] is None for entry in measured["per_query"])})
 
     if arguments.explain:
         misses = [entry for entry in measured["per_query"] if entry["rank"] is None or entry["rank"] > 1]
@@ -227,7 +238,7 @@ def main() -> int:
 
     print(section)
     print(f"report: {REPORT_PATH.relative_to(ROOT)}  raw: {RAW_PATH.relative_to(ROOT)}")
-    return 0
+    return 1 if measured["leaks"] else 0
 
 
 if __name__ == "__main__":

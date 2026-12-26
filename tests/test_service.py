@@ -79,6 +79,23 @@ class ServiceTests(unittest.TestCase):
         self.assert_error("invalid_date", lambda: self.service.list_orders(self.alice, start_date="bad"))
         self.assert_error("invalid_date", lambda: self.service.list_orders(self.alice, start_date="2026-10-11", end_date="2026-10-09"))
 
+    def test_date_filters_apply_before_the_order_limit(self):
+        with self.service.database.transaction(write=True) as connection:
+            connection.executemany(
+                "INSERT INTO orders VALUES (?, 'alice', 'alpha', 'train', '广州', ?, ?, 100, 'CNY', 1, 'completed')",
+                [(f"mid-{index:03d}", "2026-10-09", "2026-10-09") for index in range(50)]
+                + [("z-early", "2026-01-01", "2026-01-01"), ("z-late", "2026-12-31", "2026-12-31")],
+            )
+        self.assertEqual(len(self.service.list_orders(self.alice)), 50)
+        for bounds, expected in [
+            ({"start_date": "2026-12-31"}, ["z-late"]),
+            ({"end_date": "2026-01-01"}, ["z-early"]),
+            ({"start_date": "2026-12-31", "end_date": "2026-12-31"}, ["z-late"]),
+        ]:
+            with self.subTest(bounds=bounds):
+                rows = self.service.list_orders(self.alice, **bounds)
+                self.assertEqual([row["order_id"] for row in rows], expected)
+
     def test_submit_requires_explicit_confirmation(self):
         draft = self.draft()
         self.assert_error("confirmation_required", lambda: self.service.submit_draft(self.alice, draft["draft_id"], 1, "key-1"))

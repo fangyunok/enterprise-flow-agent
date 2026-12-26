@@ -144,12 +144,15 @@ class EnterpriseService:
             raise DomainError("invalid_date", "结束日期不能早于开始日期。")
         with self.database.transaction() as connection:
             self._principal(connection, principal)
-            rows = [dict(row) for row in connection.execute("SELECT * FROM orders WHERE owner_id=? AND tenant_id=? ORDER BY order_id LIMIT 50", (principal.user_id, principal.tenant_id))]
-        if start:
-            rows = [row for row in rows if row["start_date"] >= start]
-        if end:
-            rows = [row for row in rows if row["end_date"] <= end]
-        return rows
+            rows = connection.execute(
+                """SELECT * FROM orders
+                   WHERE owner_id = :owner AND tenant_id = :tenant
+                     AND (:start IS NULL OR start_date >= :start)
+                     AND (:end IS NULL OR end_date <= :end)
+                   ORDER BY order_id LIMIT 50""",
+                {"owner": principal.user_id, "tenant": principal.tenant_id, "start": start, "end": end},
+            )
+            return [dict(row) for row in rows]
 
     def _input(self, payload):
         try:
